@@ -153,6 +153,38 @@ def _drop_deps(model_name: str) -> list[Dependency]:
     ]
 
 
+def _field_ref_model_name(field: pw.Field) -> str | None:
+    """Name of the model referenced by a non-deferred FK field, or None."""
+    if not isinstance(field, pw.ForeignKeyField) or getattr(field, "deferred", False):
+        return None
+    rel_model = field.rel_model
+    if rel_model is None:
+        return None
+    if isinstance(rel_model, type) and issubclass(rel_model, pw.Model):
+        return rel_model._meta.name
+    return str(rel_model).lower()
+
+
+def _referenced_models(model: ModelCls) -> list[str]:
+    """Names of the models referenced by the FK fields of the given model (excluding itself)."""
+    names: list[str] = []
+    for field in model._meta.fields.values():
+        if (name := _field_ref_model_name(field)) and name != model._meta.name and name not in names:
+            names.append(name)
+    return names
+
+
+def _referencing_models(state: State, model_name: str) -> list[str]:
+    """Names of the models in the state that have FK fields to the given model."""
+    names: list[str] = []
+    for name, model in state.items():
+        if name == model_name:
+            continue
+        if any(_field_ref_model_name(field) == model_name for field in model._meta.fields.values()):
+            names.append(name)
+    return names
+
+
 class OperationTopologicalSorter(TopologicalSorter):
     """
     TopologicalSorter with a deterministic order of independent (mutually
@@ -207,12 +239,18 @@ class MigrationAutodetector:
                 operation.name, operation.model_name
             )
 
-        if dependency.type == Dependency.Type.CREATE:
+        if dependency.type == Dependency.Type.CREATE_FIELD:
             return (
                 isinstance(operation, AddField)
                 and operation.model_name == dependency.model_name
                 and operation.name == dependency.field_name
             )
+
+        if dependency.type == Dependency.Type.CREATE_MODEL:
+            return isinstance(operation, CreateModel) and operation.name.lower() == dependency.model_name.lower()
+
+        if dependency.type == Dependency.Type.REMOVE_MODEL:
+            return isinstance(operation, RemoveModel) and operation.model_name == dependency.model_name
 
         if dependency.type == Dependency.Type.DROP_INDEX:
             return isinstance(operation, DropIndex) and operation.model_name == dependency.model_name
@@ -261,9 +299,14 @@ class MigrationAutodetector:
         # operations deterministic.
         for name in current_fields:
             if name not in prev_fields:
-                o = AddField(model_name=model_name, name=name, field=current_fields[name])
+                field = current_fields[name]
+                o = AddField(model_name=model_name, name=name, field=field)
                 if self.is_new_pk(name, model_name):
                     o.deps.append(Dependency(model_name, None, Dependency.Type.REMOVE_PK))
+                # An FK field can be added only after the referenced model
+                # is created (if it is created in this migration).
+                if ref_name := _field_ref_model_name(field):
+                    o.deps.append(Dependency(ref_name, None, Dependency.Type.CREATE_MODEL))
                 changes.append(o)
         return changes
 
@@ -302,6 +345,10 @@ class MigrationAutodetector:
                     o = AlterField(model_name=model_name, name=name, field=current_field)
                     if self.is_new_pk(name, model_name):
                         o.deps.append(Dependency(model_name, None, Dependency.Type.REMOVE_PK))
+                    # An FK field can be altered only after the referenced
+                    # model is created (if it is created in this migration).
+                    if ref_name := _field_ref_model_name(current_field):
+                        o.deps.append(Dependency(ref_name, None, Dependency.Type.CREATE_MODEL))
                     changes.append(o)
         return changes
 
@@ -325,7 +372,7 @@ class MigrationAutodetector:
                 op = AddPrimaryKeyConstraint(model_name, *current_fields)
                 op.deps.append(Dependency(model_name, None, Dependency.Type.REMOVE_PK))
                 for f in current_fields:
-                    op.deps.append(Dependency(model_name, f, Dependency.Type.CREATE))
+                    op.deps.append(Dependency(model_name, f, Dependency.Type.CREATE_FIELD))
                 ops.append(op)
 
         return ops
@@ -392,31 +439,36 @@ class MigrationAutodetector:
     def diff_many(self) -> list[MigrateOperation]:
         """Calculate changes for migrations from models2 to models1."""
 
-        current_models = pw.sort_models(self.to_state.values())  # type: ignore[attr-defined]
-        prev_models = pw.sort_models(self.from_state.values())  # type: ignore[attr-defined]
-
-        from_state = State({m._meta.name: m for m in prev_models})
-        to_state = State({m._meta.name: m for m in current_models})
-
         changes: list[MigrateOperation] = []
 
-        for name in to_state:
+        for name in self.to_state:
             # Add new models
-            if name not in from_state:
-                index_meta = extract_index_meta(to_state[name])
-                deconstructed = ModelDeconstructor(to_state[name]).deconstruct()
-                changes.append(CreateModel(**deconstructed))
-                for i in index_meta:
-                    changes.append(i.as_operation())
+            if name not in self.from_state:
+                model = self.to_state[name]
+                create_op = CreateModel(**ModelDeconstructor(model).deconstruct())
+                # A model can be created only after the models it references.
+                for ref in _referenced_models(model):
+                    create_op.deps.append(Dependency(ref, None, Dependency.Type.CREATE_MODEL))
+                changes.append(create_op)
+                for i in extract_index_meta(model):
+                    op = i.as_operation()
+                    # A model index can be created only after the model itself.
+                    op.deps.append(Dependency(name, None, Dependency.Type.CREATE_MODEL))
+                    changes.append(op)
             # Change existing models
             else:
                 changes += self.diff_one(name)
 
-        # Remove models
-        for name in [m for m in from_state if m not in to_state]:
-            changes.append(RemoveModel(from_state[name]._meta.name))
+        # Remove models. A model can be removed only after the models that
+        # reference it are removed.
+        for name in self.from_state:
+            if name not in self.to_state:
+                remove_op = RemoveModel(self.from_state[name]._meta.name)
+                for referrer in _referencing_models(self.from_state, name):
+                    remove_op.deps.append(Dependency(referrer, None, Dependency.Type.REMOVE_MODEL))
+                changes.append(remove_op)
 
-        return changes
+        return self._sort_operations(changes)
 
     def changes(self) -> list[MigrateOperation]:
         return self.diff_many()

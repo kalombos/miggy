@@ -54,5 +54,5 @@ def test_create_model() -> None:
         ),
         """
     )
-    assert operation_to_one_line(changes[1]) == "operations.AddIndex('test','i1','i2',name='test_i1_i2',unique=True,),"
-    assert operation_to_one_line(changes[2]) == "operations.AddIndex('test','i1','i2',name='i3',),"
+    assert operation_to_one_line(changes[1]) == "operations.AddIndex('test','i1','i2',name='i3',),"
+    assert operation_to_one_line(changes[2]) == "operations.AddIndex('test','i1','i2',name='test_i1_i2',unique=True,),"

@@ -36,7 +36,11 @@ class Dependency(namedtuple("Dependency", "model_name field_name type")):
         REMOVE_PK = auto()
         # Matches AddField(model, field_name). Used to create a field before
         # operations that need it (e.g. AddPrimaryKeyConstraint on that field).
-        CREATE = auto()
+        CREATE_FIELD = auto()
+        # Matches CreateModel(model). Used to create a model after the models
+        # it references (via FK fields), and to create FK fields after the
+        # referenced model is created.
+        CREATE_MODEL = auto()
         # Matches DropIndex(model). Used to drop indexes before any other
         # operation on the model (highest priority).
         DROP_INDEX = auto()
@@ -48,6 +52,9 @@ class Dependency(namedtuple("Dependency", "model_name field_name type")):
         # RemovePrimaryKeyConstraint. Used to create indexes and check
         # constraints after all other operations on the model (lowest priority).
         MODIFY_MODEL = auto()
+        # Matches RemoveModel(model). Used to remove a model only after the
+        # models that reference it (children are dropped before parents).
+        REMOVE_MODEL = auto()
 
 
 class MigrateOperation:
