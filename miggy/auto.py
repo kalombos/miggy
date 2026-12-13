@@ -184,18 +184,8 @@ def _referencing_models(state: State, model_name: str) -> list[str]:
 
 
 class OperationTopologicalSorter(TopologicalSorter):
-    """
-    TopologicalSorter with a deterministic order of independent (mutually
-    ready) operations. TopologicalSorter itself keeps ready nodes in a set,
-    so their order is arbitrary (hash-based) and not stable across runs.
-
-    Ready operations are sorted by their deconstructed form, so the order
-    depends only on the operations' content. This relies on every operation
-    keeping a unique string (model_name/name) before any value whose repr
-    may embed memory addresses (e.g. pw.SQL has no custom __repr__).
-    """
-
     def get_ready(self):
+        # sort operations for deterministic order
         return sorted(super().get_ready(), key=lambda op: str(op.deconstruct()))
 
 
@@ -293,8 +283,6 @@ class MigrationAutodetector:
         prev_fields = prev._meta.fields
         current_fields = current._meta.fields
         changes = []
-        # Iterate in field declaration order to keep the generated
-        # operations deterministic.
         for name in current_fields:
             if name not in prev_fields:
                 field = current_fields[name]
@@ -315,8 +303,6 @@ class MigrationAutodetector:
         prev_fields = prev._meta.fields
         current_fields = current._meta.fields
         changes = []
-        # Iterate in field declaration order to keep the generated
-        # operations deterministic.
         for name in prev_fields:
             if name not in current_fields:
                 op = RemoveField(model_name=model_name, name=name)
@@ -382,9 +368,6 @@ class MigrationAutodetector:
         prev_constraints = extract_check_meta(prev)
         current_constraints = extract_check_meta(current)
 
-        # extract_check_meta returns constraints sorted by name, so iterating
-        # over the lists (instead of set differences) keeps the generated
-        # operations deterministic.
         create_ops: list[AddCheckConstraint] = []
         drop_ops: list[RemoveCheckConstraint] = []
         prev_set = set(prev_constraints)
