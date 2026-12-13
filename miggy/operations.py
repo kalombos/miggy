@@ -21,9 +21,33 @@ RunPythonF = Callable[["SchemaMigrator", "State"], None]
 
 
 class Dependency(namedtuple("Dependency", "model_name field_name type")):
+    """
+    A dependency of a migrate operation on other operations of the same
+    migration, used by the autodetector to order operations. An operation
+    with this dependency is executed AFTER the operations it matches
+    (see MigrationAutodetector.check_dependency). field_name is None for
+    model-level dependencies.
+    """
+
     class Type(Enum):
+        # Matches RemovePrimaryKeyConstraint(model), and RemoveField/AlterField
+        # of the old pk field. Used to remove the pk constraint before creating
+        # the new pk field or removing/altering the old pk field.
         REMOVE_PK = auto()
+        # Matches AddField(model, field_name). Used to create a field before
+        # operations that need it (e.g. AddPrimaryKeyConstraint on that field).
         CREATE = auto()
+        # Matches DropIndex(model). Used to drop indexes before any other
+        # operation on the model (highest priority).
+        DROP_INDEX = auto()
+        # Matches RemoveCheckConstraint(model). Used to drop check constraints
+        # before any other operation on the model (highest priority).
+        DROP_CHECK_CONSTRAINT = auto()
+        # Matches all operations that modify the model structure: RenameTable,
+        # AddField, RemoveField, AlterField, AddPrimaryKeyConstraint and
+        # RemovePrimaryKeyConstraint. Used to create indexes and check
+        # constraints after all other operations on the model (lowest priority).
+        MODIFY_MODEL = auto()
 
 
 class MigrateOperation:

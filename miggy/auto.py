@@ -47,7 +47,11 @@ class IndexMeta(NamedTuple):
         if self.where is not None:
             kwargs["where"] = pw.SQL(self.where)
 
-        return AddIndex(self.model, *self.fields, name=self.name, **kwargs)
+        op = AddIndex(self.model, *self.fields, name=self.name, **kwargs)
+        # Creating an index has the lowest priority, so it must be executed
+        # after all other operations on the model.
+        op.deps.append(Dependency(self.model, None, Dependency.Type.MODIFY_MODEL))
+        return op
 
 
 class IndexMetaExtractor:
@@ -128,11 +132,29 @@ def diff_indexes_from_meta(current: ModelCls, prev: ModelCls) -> tuple[list[AddI
     current_indexes = extract_index_meta(current)
     prev_indexes = extract_index_meta(prev)
 
-    for index_meta in set(current_indexes) - set(prev_indexes):
-        create_changes.append(index_meta.as_operation())
-    for index_meta in set(prev_indexes) - set(current_indexes):
-        drop_changes.append(DropIndex(prev._meta.name, index_meta.name))
+    current_set = set(current_indexes)
+    prev_set = set(prev_indexes)
+    for index_meta in current_indexes:
+        if index_meta not in prev_set:
+            create_changes.append(index_meta.as_operation())
+    for index_meta in prev_indexes:
+        if index_meta not in current_set:
+            drop_changes.append(DropIndex(prev._meta.name, index_meta.name))
     return create_changes, drop_changes
+
+
+def _drop_deps(model_name: str) -> list[Dependency]:
+    """Deps to run an operation after all index and check constraint drops on the model."""
+    return [
+        Dependency(model_name, None, Dependency.Type.DROP_INDEX),
+        Dependency(model_name, None, Dependency.Type.DROP_CHECK_CONSTRAINT),
+    ]
+
+
+class OperationTopologicalSorter(TopologicalSorter):
+    def get_ready(self):
+        # sort operations for deterministic order
+        return sorted(super().get_ready(), key=lambda op: str(op.deconstruct()))
 
 
 def _get_primary_keys(m: ModelCls):
@@ -154,7 +176,7 @@ class MigrationAutodetector:
         Reorder to make things possible. Reordering may be needed so FKs work
         nicely inside the same app.
         """
-        ts: TopologicalSorter = TopologicalSorter()
+        ts = OperationTopologicalSorter()
         for op in operations:
             ts.add(op)
             for dep in op.deps:
@@ -180,6 +202,28 @@ class MigrationAutodetector:
                 and operation.name == dependency.field_name
             )
 
+        if dependency.type == Dependency.Type.DROP_INDEX:
+            return isinstance(operation, DropIndex) and operation.model_name == dependency.model_name
+
+        if dependency.type == Dependency.Type.DROP_CHECK_CONSTRAINT:
+            return isinstance(operation, RemoveCheckConstraint) and operation.model_name == dependency.model_name
+
+        if dependency.type == Dependency.Type.MODIFY_MODEL:
+            return (
+                isinstance(
+                    operation,
+                    (
+                        RenameTable,
+                        AddField,
+                        RemoveField,
+                        AlterField,
+                        RemovePrimaryKeyConstraint,
+                        AddPrimaryKeyConstraint,
+                    ),
+                )
+                and operation.model_name == dependency.model_name
+            )
+
         raise ValueError("Can't handle dependency %r" % (dependency,))
 
     @lru_cache  # noqa: B019
@@ -201,11 +245,12 @@ class MigrationAutodetector:
         prev_fields = prev._meta.fields
         current_fields = current._meta.fields
         changes = []
-        for name in set(current_fields) - set(prev_fields):
-            o = AddField(model_name=model_name, name=name, field=current_fields[name])
-            if self.is_new_pk(name, model_name):
-                o.deps.append(Dependency(model_name, None, Dependency.Type.REMOVE_PK))
-            changes.append(o)
+        for name in current_fields:
+            if name not in prev_fields:
+                o = AddField(model_name=model_name, name=name, field=current_fields[name])
+                if self.is_new_pk(name, model_name):
+                    o.deps.append(Dependency(model_name, None, Dependency.Type.REMOVE_PK))
+                changes.append(o)
         return changes
 
     def generate_removed_fields(self, model_name: str) -> list[RemoveField]:
@@ -215,13 +260,14 @@ class MigrationAutodetector:
         prev_fields = prev._meta.fields
         current_fields = current._meta.fields
         changes = []
-        for name in set(prev_fields) - set(current_fields):
-            op = RemoveField(model_name=model_name, name=name)
-            # We make removing pk constraint first before removing fields
-            # except the field is the single pk field to avoid cycle dependency
-            if not self.is_old_pk(name, model_name):
-                op.deps.append(Dependency(model_name, name, Dependency.Type.REMOVE_PK))
-            changes.append(op)
+        for name in prev_fields:
+            if name not in current_fields:
+                op = RemoveField(model_name=model_name, name=name)
+                # We make removing pk constraint first before removing fields
+                # except the field is the single pk field to avoid cycle dependency
+                if not self.is_old_pk(name, model_name):
+                    op.deps.append(Dependency(model_name, name, Dependency.Type.REMOVE_PK))
+                changes.append(op)
         return changes
 
     def generate_altered_fields(self, model_name: str) -> list[AlterField]:
@@ -231,13 +277,14 @@ class MigrationAutodetector:
         prev_fields = prev._meta.fields
         current_fields = current._meta.fields
         changes = []
-        for name in set(current_fields).intersection(prev_fields):
-            current_field, prev_field = current_fields[name], prev_fields[name]
-            if fields_not_equal(current_field, prev_field):
-                o = AlterField(model_name=model_name, name=name, field=current_field)
-                if self.is_new_pk(name, model_name):
-                    o.deps.append(Dependency(model_name, None, Dependency.Type.REMOVE_PK))
-                changes.append(o)
+        for name in current_fields:
+            if name in prev_fields:
+                current_field, prev_field = current_fields[name], prev_fields[name]
+                if fields_not_equal(current_field, prev_field):
+                    o = AlterField(model_name=model_name, name=name, field=current_field)
+                    if self.is_new_pk(name, model_name):
+                        o.deps.append(Dependency(model_name, None, Dependency.Type.REMOVE_PK))
+                    changes.append(o)
         return changes
 
     def generate_altered_primary_keys(self, model_name: str) -> list[MigrateOperation]:
@@ -276,10 +323,18 @@ class MigrationAutodetector:
 
         create_ops: list[AddCheckConstraint] = []
         drop_ops: list[RemoveCheckConstraint] = []
-        for check_meta in set(current_constraints) - set(prev_constraints):
-            create_ops.append(AddCheckConstraint(model_name, check_meta.name, check_meta.constraint))
-        for check_meta in set(prev_constraints) - set(current_constraints):
-            drop_ops.append(RemoveCheckConstraint(model_name, check_meta.name))
+        prev_set = set(prev_constraints)
+        current_set = set(current_constraints)
+        for check_meta in current_constraints:
+            if check_meta not in prev_set:
+                op = AddCheckConstraint(model_name, check_meta.name, check_meta.constraint)
+                # Creating a check constraint has the lowest priority, so it must be
+                # executed after all other operations on the model.
+                op.deps.append(Dependency(model_name, None, Dependency.Type.MODIFY_MODEL))
+                create_ops.append(op)
+        for check_meta in prev_constraints:
+            if check_meta not in current_set:
+                drop_ops.append(RemoveCheckConstraint(model_name, check_meta.name))
         return create_ops, drop_ops
 
     def diff_one(self, model_name: str) -> list[MigrateOperation]:
@@ -292,30 +347,26 @@ class MigrationAutodetector:
         if current._meta.table_name != prev._meta.table_name:
             ops.append(RenameTable(model_name, current._meta.table_name))
 
+        ops.extend(self.generate_altered_primary_keys(model_name))
+        ops.extend(self.generate_added_fields(model_name))
+        ops.extend(self.generate_removed_fields(model_name))
+        ops.extend(self.generate_altered_fields(model_name))
+
         create_index_ops, drop_index_ops = diff_indexes_from_meta(current, prev)
         create_check_ops, drop_check_ops = self.generate_altered_check_constraints(model_name)
 
-        # Drop operations before dropping fields
-        # Drop non-field indexes
+        # Dropping indexes and check constraints has the highest priority,
+        # creating them - the lowest. The priority is encoded in deps,
+        # so the order of the operations list below does not matter.
         ops.extend(drop_index_ops)
-        # Drop non-field check constraints
         ops.extend(drop_check_ops)
-
-        field_ops: list[MigrateOperation] = []
-        field_ops.extend(self.generate_altered_primary_keys(model_name))
-        field_ops.extend(self.generate_added_fields(model_name))
-        field_ops.extend(self.generate_removed_fields(model_name))
-        field_ops.extend(self.generate_altered_fields(model_name))
-        field_ops = self._sort_operations(field_ops)
-
-        ops.extend(field_ops)
-        # Create operations after creating fields
-        # Create non-field indexes
         ops.extend(create_index_ops)
-        # Create non-field check constraints
         ops.extend(create_check_ops)
+        for op in ops:
+            if not isinstance(op, (DropIndex, RemoveCheckConstraint)):
+                op.deps.extend(_drop_deps(model_name))
 
-        return ops
+        return self._sort_operations(ops)
 
     def diff_many(self) -> list[MigrateOperation]:
         """Calculate changes for migrations from models2 to models1."""
