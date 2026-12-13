@@ -132,8 +132,6 @@ def diff_indexes_from_meta(current: ModelCls, prev: ModelCls) -> tuple[list[AddI
     current_indexes = extract_index_meta(current)
     prev_indexes = extract_index_meta(prev)
 
-    # Iterate in index definition order to keep the generated operations
-    # deterministic (sets of index metas are not ordered).
     current_set = set(current_indexes)
     prev_set = set(prev_indexes)
     for index_meta in current_indexes:
@@ -336,8 +334,6 @@ class MigrationAutodetector:
         prev_fields = prev._meta.fields
         current_fields = current._meta.fields
         changes = []
-        # Iterate in field declaration order to keep the generated
-        # operations deterministic.
         for name in current_fields:
             if name in prev_fields:
                 current_field, prev_field = current_fields[name], prev_fields[name]
