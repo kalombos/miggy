@@ -221,10 +221,10 @@ def test_proper_order_for_fk() -> None:
                 "meta": {"primary_key": pw.CompositeKey("a", "c")},
             },
             [
-                "operations.RemovePrimaryKeyConstraint('test',),",
                 "operations.AddField(model_name='test',name='c',field=pw.CharField(),),",
-                "operations.RemoveField(model_name='test',name='b',),",
+                "operations.RemovePrimaryKeyConstraint('test',),",
                 "operations.AddPrimaryKeyConstraint('test','a','c',),",
+                "operations.RemoveField(model_name='test',name='b',),",
             ],
             id="composite_changed",
         ),
@@ -268,9 +268,9 @@ def test_proper_order_for_fk() -> None:
                 "meta": {"primary_key": pw.CompositeKey("a", "b")},
             },
             [
-                "operations.RemoveField(model_name='test',name='pk',),",
                 "operations.AddField(model_name='test',name='a',field=pw.CharField(),),",
                 "operations.AddField(model_name='test',name='b',field=pw.CharField(),),",
+                "operations.RemoveField(model_name='test',name='pk',),",
                 "operations.AddPrimaryKeyConstraint('test','a','b',),",
             ],
             id="single_pk_to_composite",
