@@ -35,7 +35,7 @@ dev = [
     "psycopg2-binary>=2.8.1",
     "ruff==0.17.6",
     "poethepoet==0.49.0",
-    "mypy==2.4.0",
+    "mypy==2.5.0",
     "commitizen>=4.13.8,<5",
     "pytest-asyncio>=1.0",
     "polyfactory>=3.5",
